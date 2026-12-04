@@ -92,9 +92,10 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use crate::{
-        AvailableSpace, Bounds, ContentMask, Context, Entity, Modifiers, MouseButton,
-        StyleRefinement, TestAppContext, Window, anchored, canvas, deferred, div, point,
-        prelude::*, px, size,
+        AnyView, App, AvailableSpace, Bounds, ContentMask, Context, Entity, HitboxBehavior, Hsla,
+        Modifiers, MouseButton, Pixels, Point, SharedString, StyleRefinement, TestAppContext,
+        VisualTestContext, Window, anchored, blue, canvas, deferred, div, fill, green, point,
+        prelude::*, px, red, size,
     };
 
     struct SubscriptionLeaf {
@@ -308,6 +309,457 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    const LEAF_SIZE: Pixels = px(50.);
+    const LEAF_COLOR: Hsla = red();
+    const LAYER_COLOR: Hsla = green();
+    const ROW_COLOR: Hsla = blue();
+
+    /// A view that counts its renders and the clicks on it. It paints a quad,
+    /// text, and a quad in a layer of its own.
+    struct PopoverLeaf {
+        renders: usize,
+        clicks: usize,
+    }
+
+    impl Render for PopoverLeaf {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .debug_selector(|| "LEAF".into())
+                .size_full()
+                .bg(LEAF_COLOR)
+                .child("leaf")
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |bounds, _, window, _| {
+                            window
+                                .paint_layer(|window| window.paint_quad(fill(bounds, LAYER_COLOR)))
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|leaf, _, _, _| leaf.clicks += 1),
+                )
+        }
+    }
+
+    /// A view that draws `child`, cached, in a popover at `position`.
+    struct PopoverHost {
+        child: AnyView,
+        position: Point<Pixels>,
+        hidden: bool,
+        /// Whether to change fonts once, while prepainting the popover, before
+        /// the child.
+        change_fonts: Rc<Cell<bool>>,
+        renders: usize,
+    }
+
+    impl Render for PopoverHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let change_fonts = self.change_fonts.clone();
+            let change_fonts = move |_: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+                if change_fonts.take() {
+                    window.text_system().add_fonts(Vec::new()).unwrap();
+                }
+            };
+            div().size_full().child(deferred(
+                anchored().position(self.position).child(
+                    div()
+                        .size(LEAF_SIZE)
+                        .when(self.hidden, |this| this.invisible())
+                        .child(canvas(change_fonts, |_, _, _, _| {}).absolute())
+                        .child(
+                            self.child
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                ),
+            ))
+        }
+    }
+
+    struct PopoverRoot {
+        host: Entity<PopoverHost>,
+        rows: usize,
+        /// How many lines of text to shape before the popovers are
+        /// prepainted, and before they're painted.
+        texts: (usize, usize),
+        renders: usize,
+    }
+
+    /// Shapes `count` distinct lines, like a tooltip measuring its text.
+    fn shape_texts(count: usize, window: &mut Window) {
+        for index in 0..count {
+            let text = SharedString::from(format!("text {index}"));
+            let run = window.text_style().to_run(text.len());
+            window.text_system().shape_line(text, px(16.), &[run], None);
+        }
+    }
+
+    impl Render for PopoverRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let (prepaint_texts, paint_texts) = self.texts;
+            div()
+                .size_full()
+                .child(
+                    self.host
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .child(canvas(
+                    move |_, window, _| shape_texts(prepaint_texts, window),
+                    move |_, _, window, _| shape_texts(paint_texts, window),
+                ))
+                .child(div().absolute().children((0..self.rows).map(|_| {
+                    div()
+                        .size(px(10.))
+                        .bg(ROW_COLOR)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                })))
+        }
+    }
+
+    /// A root that draws `rows` clickable rows after a cached host, which
+    /// draws a cached leaf in a popover, possibly through more such hosts.
+    struct PopoverTest<'a> {
+        cx: &'a mut VisualTestContext,
+        root: Entity<PopoverRoot>,
+        hosts: Vec<Entity<PopoverHost>>,
+        leaf: Entity<PopoverLeaf>,
+        leaf_origin: Point<Pixels>,
+    }
+
+    impl<'a> PopoverTest<'a> {
+        fn new(cx: &'a mut TestAppContext, rows: usize, depth: usize) -> Self {
+            let leaf = cx.new(|_| PopoverLeaf {
+                renders: 0,
+                clicks: 0,
+            });
+            let mut hosts = Vec::new();
+            let mut child = AnyView::from(leaf.clone());
+            let origin = |level: usize| point(px(100. + 200. * level as f32), px(100.));
+            for level in (0..depth).rev() {
+                let host = cx.new(|_| PopoverHost {
+                    child,
+                    position: origin(level),
+                    hidden: false,
+                    change_fonts: Rc::default(),
+                    renders: 0,
+                });
+                child = host.clone().into();
+                hosts.insert(0, host);
+            }
+            let host = hosts[0].clone();
+            let (root, cx) = cx.add_window_view(|_, _| PopoverRoot {
+                host,
+                rows,
+                texts: (0, 0),
+                renders: 0,
+            });
+            cx.run_until_parked();
+            let test = Self {
+                cx,
+                root,
+                hosts,
+                leaf,
+                leaf_origin: origin(depth - 1),
+            };
+            assert_eq!(test.renders(), vec![1; depth + 2]);
+            check_leaf(test.cx, &test.leaf, test.leaf_origin, "first frame");
+            test
+        }
+
+        /// How many times each view rendered: the root, then the hosts from
+        /// the outermost, then the leaf.
+        fn renders(&self) -> Vec<usize> {
+            let cx = &*self.cx;
+            let mut renders = vec![self.root.read_with(cx, |root, _| root.renders)];
+            renders.extend(
+                self.hosts
+                    .iter()
+                    .map(|host| host.read_with(cx, |host, _| host.renders)),
+            );
+            renders.push(self.leaf.read_with(cx, |leaf, _| leaf.renders));
+            renders
+        }
+
+        /// Draws a frame after `update`. Checks that the views down to
+        /// `rendered`, in the order of [`Self::renders`], rendered, and that
+        /// the views below them reused their caches.
+        fn draw(&mut self, context: &str, rendered: usize, update: impl FnOnce(&mut App)) {
+            let mut expected = self.renders();
+            for renders in &mut expected[..=rendered] {
+                *renders += 1;
+            }
+            self.cx.update(|_, cx| update(cx));
+            self.cx.run_until_parked();
+            assert_eq!(self.renders(), expected, "{context}: renders");
+            if self.hosts[0].read_with(&*self.cx, |host, _| host.hidden) {
+                assert_eq!(self.cx.debug_bounds("LEAF"), None, "{context}");
+            } else {
+                check_leaf(self.cx, &self.leaf, self.leaf_origin, context);
+                // A frame drawn for the click would render everything again.
+                assert_eq!(self.renders(), expected, "{context}: click draws");
+            }
+        }
+
+        /// Draws a frame in which only the root renders, with `rows` rows, so
+        /// the hosts and their popovers are reused at another offset.
+        fn set_rows(&mut self, rows: usize) {
+            let root = self.root.clone();
+            self.draw(&format!("{rows} rows"), 0, |cx| {
+                root.update(cx, |root, cx| {
+                    root.rows = rows;
+                    cx.notify();
+                })
+            });
+        }
+
+        /// Draws a frame in which only the root renders, shaping `texts` lines
+        /// before the popovers' prepaint and paint, so the popovers are reused
+        /// at another offset in the frame's text layouts.
+        fn set_texts(&mut self, texts: (usize, usize)) {
+            let root = self.root.clone();
+            self.draw(&format!("{texts:?} texts"), 0, |cx| {
+                root.update(cx, |root, cx| {
+                    root.texts = texts;
+                    cx.notify();
+                })
+            });
+        }
+
+        /// Draws a frame after notifying the view at `depth`, in the order of
+        /// [`Self::renders`], so it renders along with its ancestors.
+        fn notify(&mut self, depth: usize) {
+            let mut views = vec![self.root.entity_id()];
+            views.extend(self.hosts.iter().map(|host| host.entity_id()));
+            views.push(self.leaf.entity_id());
+            let view = views[depth];
+            self.draw(&format!("notify view {depth}"), depth, |cx| cx.notify(view));
+        }
+    }
+
+    /// Checks that `leaf` is drawn at `origin`, with its quads, and that it
+    /// gets clicks on it.
+    fn check_leaf(
+        cx: &mut VisualTestContext,
+        leaf: &Entity<PopoverLeaf>,
+        origin: Point<Pixels>,
+        context: &str,
+    ) {
+        let bounds = Bounds::new(origin, size(LEAF_SIZE, LEAF_SIZE));
+        assert_eq!(cx.debug_bounds("LEAF"), Some(bounds), "{context}");
+
+        let clicks = leaf.read_with(&*cx, |leaf, _| leaf.clicks);
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        assert_eq!(
+            leaf.read_with(&*cx, |leaf, _| leaf.clicks),
+            clicks + 1,
+            "{context}: click the leaf"
+        );
+
+        let (quads, scale_factor) = cx.update(|window, _| {
+            let quads = window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .filter(|quad| quad.background != ROW_COLOR.into())
+                .map(|quad| (quad.background, quad.bounds))
+                .collect::<Vec<_>>();
+            (quads, window.scale_factor())
+        });
+        let bounds = bounds.scale(scale_factor);
+        assert_eq!(
+            quads,
+            [(LEAF_COLOR.into(), bounds), (LAYER_COLOR.into(), bounds)],
+            "{context}: the leaf's quads"
+        );
+    }
+
+    /// A cached view in a popover (a deferred draw) of a cached host keeps its
+    /// own cache when the host is reused at a lower offset, and then renders
+    /// again. Its recorded ranges used to stay where they were recorded, so its
+    /// next reuse indexed past the end of the frame and panicked.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_follows_shrinking_frame(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 20, 1);
+        test.set_rows(0);
+        test.notify(1);
+        test.notify(2);
+    }
+
+    /// As above, at a higher offset. The leaf's recorded ranges used to index
+    /// the rows' output instead, so its clicks went missing.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_follows_growing_frame(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 0, 1);
+        test.set_rows(20);
+        test.notify(1);
+        test.notify(2);
+    }
+
+    /// As above, through a popover in a popover, each cached.
+    #[gpui::test]
+    fn test_cached_views_in_nested_deferred_draws_follow_their_parents(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 20, 2);
+        test.set_rows(0);
+        test.notify(1);
+        test.set_rows(30);
+        test.notify(2);
+        test.notify(3);
+    }
+
+    /// Text shaped before a popover is painted, like a tooltip measuring its
+    /// text in its first frame, moves the popover's text layouts. The leaf's
+    /// recorded paint range used to stay where it was recorded while its host
+    /// was reused, so its next reuse indexed past the end of the layouts and
+    /// panicked.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_follows_text_painted_before_it(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 0, 1);
+        for texts in [5, 4] {
+            test.set_texts((0, texts));
+            test.notify(1);
+        }
+        test.notify(2);
+    }
+
+    /// As above, with text shaped before the popover is prepainted.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_follows_text_prepainted_before_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut test = PopoverTest::new(cx, 0, 1);
+        for texts in [5, 4] {
+            test.set_texts((texts, 0));
+            test.notify(1);
+        }
+        test.notify(2);
+    }
+
+    /// A popover that changes fonts before its leaf lays its text out records
+    /// text layouts from two font generations, so none are reused with it.
+    /// The leaf's record must move to the layouts that were reused: none.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_after_fonts_change_within_it(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 0, 1);
+        let (host, leaf) = (test.hosts[0].clone(), test.leaf.clone());
+        test.draw("change fonts in the popover", 2, |cx| {
+            host.update(cx, |host, cx| {
+                host.change_fonts.set(true);
+                cx.notify();
+            });
+            leaf.update(cx, |_, cx| cx.notify());
+        });
+        test.set_rows(0);
+        test.notify(1);
+        test.notify(2);
+    }
+
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_after_fonts_change_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let mut test = PopoverTest::new(cx, 20, 1);
+        test.cx
+            .update(|window, _| window.text_system().add_fonts(Vec::new()))
+            .unwrap();
+        test.set_rows(0);
+        test.notify(1);
+        test.notify(2);
+    }
+
+    /// A cached view prepainted under a hidden parent isn't painted, so it
+    /// has nothing to reuse when it's shown again, and renders.
+    #[gpui::test]
+    fn test_cached_view_renders_when_its_hidden_parent_shows_it(cx: &mut TestAppContext) {
+        let mut test = PopoverTest::new(cx, 0, 1);
+        for (hidden, rendered) in [(true, 1), (false, 2)] {
+            let host = test.hosts[0].clone();
+            test.draw(&format!("hidden: {hidden}"), rendered, |cx| {
+                host.update(cx, |host, cx| {
+                    host.hidden = hidden;
+                    cx.notify();
+                })
+            });
+        }
+        test.notify(1);
+    }
+
+    /// Prepaints a cached leaf like a list that autoscrolls: when `retry` is
+    /// set, it prepaints the leaf, then rolls that back to prepaint it again
+    /// after another hitbox.
+    struct RetryRoot {
+        leaf: Entity<PopoverLeaf>,
+        retry: bool,
+    }
+
+    impl Render for RetryRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (leaf, retry) = (self.leaf.clone(), self.retry);
+            let prepaint = move |_: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+                let prepaint_leaf = |window: &mut Window, cx: &mut App| {
+                    let mut leaf = leaf
+                        .clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element();
+                    let available_space = size(LEAF_SIZE, LEAF_SIZE).into();
+                    leaf.prepaint_as_root(point(px(100.), px(100.)), available_space, window, cx);
+                    leaf
+                };
+                if retry {
+                    window
+                        .transact(|window| -> Result<(), ()> {
+                            prepaint_leaf(window, cx);
+                            Err(())
+                        })
+                        .unwrap_err();
+                }
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.)));
+                window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                prepaint_leaf(window, cx)
+            };
+            canvas(prepaint, |_, mut leaf, window, cx| leaf.paint(window, cx)).size_full()
+        }
+    }
+
+    /// A cached view prepainted again in a frame, after its first prepaint
+    /// was rolled back, renders: what it recorded the first time indexes the
+    /// frame being drawn, not the one before.
+    #[gpui::test]
+    fn test_cached_view_renders_when_prepainted_again_after_rollback(cx: &mut TestAppContext) {
+        let leaf = cx.new(|_| PopoverLeaf {
+            renders: 0,
+            clicks: 0,
+        });
+        let (root, cx) = cx.add_window_view(|_, _| RetryRoot {
+            leaf: leaf.clone(),
+            retry: false,
+        });
+        cx.run_until_parked();
+        for (retry, renders) in [(true, 2), (false, 2)] {
+            root.update(cx, |root, cx| {
+                root.retry = retry;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let context = format!("retry: {retry}");
+            check_leaf(cx, &leaf, point(px(100.), px(100.)), &context);
+            assert_eq!(
+                leaf.read_with(&*cx, |leaf, _| leaf.renders),
+                renders,
+                "{context}"
+            );
+        }
     }
 
     struct MaskedOverlayView(Rc<Cell<usize>>);
