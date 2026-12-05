@@ -312,13 +312,49 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-struct ViewElementState {
+pub(crate) struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    /// The draws whose frames `prepaint_range` and `paint_range` index. A
+    /// range is only reused against the frame drawn just before.
+    prepaint_frame: u64,
+    paint_frame: u64,
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+impl ViewElementState {
+    /// Moves the prepaint range along with `old`, a reused range of the
+    /// rendered frame that contains it, copied to `new_start` in the next.
+    pub(crate) fn rebase_prepaint(
+        &mut self,
+        old: &Range<PrepaintStateIndex>,
+        new_start: &PrepaintStateIndex,
+        frames_drawn: u64,
+    ) {
+        if self.prepaint_frame + 1 == frames_drawn {
+            self.prepaint_range = self.prepaint_range.start.rebase(old, new_start)
+                ..self.prepaint_range.end.rebase(old, new_start);
+            self.prepaint_frame = frames_drawn;
+        }
+    }
+
+    /// Moves the paint range along with `old`, a reused range of the rendered
+    /// frame that contains it, copied to `new_start` in the next.
+    pub(crate) fn rebase_paint(
+        &mut self,
+        old: &Range<PaintIndex>,
+        new_start: &PaintIndex,
+        frames_drawn: u64,
+    ) {
+        if self.paint_frame + 1 == frames_drawn {
+            self.paint_range = self.paint_range.start.rebase(old, new_start)
+                ..self.paint_range.end.rebase(old, new_start);
+            self.paint_frame = frames_drawn;
+        }
+    }
 }
 
 struct ViewElementCacheKey {
@@ -548,6 +584,8 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && element_state.prepaint_frame + 1 == window.frames_drawn
+                    && element_state.paint_frame + 1 == window.frames_drawn
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -555,6 +593,7 @@ fn prepaint_view(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.prepaint_frame = window.frames_drawn;
 
                     return (None, element_state);
                 }
@@ -577,6 +616,8 @@ fn prepaint_view(
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
+                        prepaint_frame: window.frames_drawn,
+                        paint_frame: 0,
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
@@ -644,6 +685,7 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.paint_frame = window.frames_drawn;
 
                     ((), element_state)
                 },

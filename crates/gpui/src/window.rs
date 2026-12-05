@@ -23,9 +23,9 @@ use crate::{
     SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    Underline, UnderlineStyle, ViewElementState, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1100,6 +1100,84 @@ pub(crate) struct PaintIndex {
     painted_images_index: usize,
 }
 
+impl PrepaintStateIndex {
+    /// Where an index recorded within `old`, a reused range of the rendered
+    /// frame, lands in the next frame. A reused range is copied one entry for
+    /// one, so everything in it moves by as much as its start; text layouts
+    /// may not be copied at all, see `LineLayoutIndex::rebase`.
+    pub(crate) fn rebase(&self, old: &Range<Self>, new_start: &Self) -> Self {
+        let old_start = &old.start;
+        let Self {
+            hitboxes_index,
+            tooltips_index,
+            deferred_draws_index,
+            dispatch_tree_index,
+            accessed_element_states_index,
+            line_layout_index,
+        } = self;
+        Self {
+            hitboxes_index: hitboxes_index - old_start.hitboxes_index + new_start.hitboxes_index,
+            tooltips_index: tooltips_index - old_start.tooltips_index + new_start.tooltips_index,
+            deferred_draws_index: deferred_draws_index - old_start.deferred_draws_index
+                + new_start.deferred_draws_index,
+            dispatch_tree_index: dispatch_tree_index - old_start.dispatch_tree_index
+                + new_start.dispatch_tree_index,
+            accessed_element_states_index: accessed_element_states_index
+                - old_start.accessed_element_states_index
+                + new_start.accessed_element_states_index,
+            line_layout_index: line_layout_index.rebase(
+                &old_start.line_layout_index,
+                &old.end.line_layout_index,
+                &new_start.line_layout_index,
+            ),
+        }
+    }
+}
+
+impl PaintIndex {
+    /// Where an index recorded within a reused range of the rendered frame
+    /// lands in the next frame. See [`PrepaintStateIndex::rebase`].
+    pub(crate) fn rebase(&self, old: &Range<Self>, new_start: &Self) -> Self {
+        let old_start = &old.start;
+        let Self {
+            scene_index,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index,
+            mouse_listeners_index,
+            input_handlers_index,
+            cursor_styles_index,
+            accessed_element_states_index,
+            tab_handle_index,
+            line_layout_index,
+            painted_images_index,
+        } = self;
+        Self {
+            scene_index: scene_index - old_start.scene_index + new_start.scene_index,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: debug_bounds_index - old_start.debug_bounds_index
+                + new_start.debug_bounds_index,
+            mouse_listeners_index: mouse_listeners_index - old_start.mouse_listeners_index
+                + new_start.mouse_listeners_index,
+            input_handlers_index: input_handlers_index - old_start.input_handlers_index
+                + new_start.input_handlers_index,
+            cursor_styles_index: cursor_styles_index - old_start.cursor_styles_index
+                + new_start.cursor_styles_index,
+            accessed_element_states_index: accessed_element_states_index
+                - old_start.accessed_element_states_index
+                + new_start.accessed_element_states_index,
+            tab_handle_index: tab_handle_index - old_start.tab_handle_index
+                + new_start.tab_handle_index,
+            line_layout_index: line_layout_index.rebase(
+                &old_start.line_layout_index,
+                &old.end.line_layout_index,
+                &new_start.line_layout_index,
+            ),
+            painted_images_index: painted_images_index - old_start.painted_images_index
+                + new_start.painted_images_index,
+        }
+    }
+}
+
 impl Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
@@ -1523,6 +1601,10 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// How many frames the window has drawn, counting the one being drawn. A
+    /// cached view's recorded ranges are only reused while they index the
+    /// frame drawn before.
+    pub(crate) frames_drawn: u64,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2725,6 +2807,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            frames_drawn: 0,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -4135,6 +4218,7 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        self.frames_drawn += 1;
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4725,6 +4809,13 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        let new_start = self.prepaint_index();
+        let frames_drawn = self.frames_drawn;
+        self.rebase_reused_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |view| view.rebase_prepaint(&range, &new_start, frames_drawn),
+        );
+
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4792,6 +4883,13 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        let new_start = self.paint_index();
+        let frames_drawn = self.frames_drawn;
+        self.rebase_reused_views(
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index,
+            |view| view.rebase_paint(&range, &new_start, frames_drawn),
+        );
+
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -4839,6 +4937,26 @@ impl Window {
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
         );
+    }
+
+    /// Cached views drawn within a reused range aren't visited, so their
+    /// recorded ranges would go on indexing the rendered frame after it's
+    /// replaced. Move them with the range, so they can be reused on their own
+    /// later. A view in a deferred draw needs this, since an ancestor that
+    /// renders again doesn't refresh it.
+    fn rebase_reused_views(
+        &mut self,
+        accessed_element_states: Range<usize>,
+        mut rebase: impl FnMut(&mut ViewElementState),
+    ) {
+        for key in &self.rendered_frame.accessed_element_states[accessed_element_states] {
+            if key.1 == TypeId::of::<ViewElementState>()
+                && let Some(state) = self.rendered_frame.element_states.get_mut(key)
+                && let Some(Some(view)) = state.inner.downcast_mut::<Option<ViewElementState>>()
+            {
+                rebase(view);
+            }
+        }
     }
 
     /// Push a text style onto the stack, and call a function with that style active.

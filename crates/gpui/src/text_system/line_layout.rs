@@ -703,6 +703,26 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// Where an index recorded within `old_start..old_end` lands in the next
+    /// frame, once `reuse_layouts` has copied that range to `new_start`. It
+    /// copies nothing if the font generation changed within or since the
+    /// range, and then every index in it lands on `new_start`.
+    pub(crate) fn rebase(&self, old_start: &Self, old_end: &Self, new_start: &Self) -> Self {
+        if old_start.font_generation != new_start.font_generation
+            || old_end.font_generation != new_start.font_generation
+        {
+            return new_start.clone();
+        }
+        LineLayoutIndex {
+            font_generation: self.font_generation,
+            lines_index: self.lines_index - old_start.lines_index + new_start.lines_index,
+            wrapped_lines_index: self.wrapped_lines_index - old_start.wrapped_lines_index
+                + new_start.wrapped_lines_index,
+        }
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,
